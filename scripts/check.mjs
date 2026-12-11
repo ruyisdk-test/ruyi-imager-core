@@ -28,10 +28,13 @@ execFileSync('go', ['test', './...'], {
 const scripts = readdirSync(path.join(root, 'scripts'))
   .filter((name) => name.endsWith('.mjs'))
   .map((name) => path.join('scripts', name));
+const device = readdirSync(path.join(root, 'device'))
+  .filter((name) => name.endsWith('.js'))
+  .map((name) => path.join('device', name));
 const tests = readdirSync(path.join(root, 'test'))
   .filter((name) => name.endsWith('.mjs'))
   .map((name) => path.join('test', name));
-for (const file of ['worker.js', ...scripts, ...tests])
+for (const file of ['worker.js', ...device, ...scripts, ...tests])
   execFileSync(process.execPath, ['--check', file], {
     cwd: root,
     stdio: 'inherit',

@@ -1,6 +1,19 @@
 # Ruyi Imager Core
 
-The shared WebAssembly runtime for RuyiSDK device provisioning. This repository contains no application UI and no native display or disk-writer host.
+The shared WebAssembly runtime and host-independent device logic for RuyiSDK device provisioning. This repository contains no application UI and no native display or disk-writer host.
+
+## Device modules
+
+`device/` holds the ES modules every host imports directly:
+
+- `fastboot.js`: the `FastbootSession` fastboot protocol over a WebUSB-shaped `navigator.usb`.
+- `sparse.js`: Android sparse image resplitting within a device download limit.
+- `spacemit.js`: Bianbu GPT gzip rules and aligned gzip payload generation.
+- `runtime.js`: the `ProvisionRuntime` client for `device-worker.js`.
+
+`FastbootSession` only needs `navigator.usb` to expose `requestDevice`, `getDevices`, `addEventListener` and `removeEventListener`, and each device to implement `open`, `close`, `claimInterface`, `transferIn` and `transferOut`. A native host can satisfy this shape with its own USB bridge.
+
+`ProvisionRuntime` takes `{ base, api, log, signal, trace }`, where `base` locates `device-worker.js` and `device-runtime/`, and `api` is the packages-index API base URL. The site passes `api` as `${base}data/api/api_packages_index/`, and a bundled host passes the directory holding its catalog.
 
 ## Contract
 
