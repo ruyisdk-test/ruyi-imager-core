@@ -194,7 +194,7 @@ export class FastbootSession {
       return { type, value, info };
     }
   }
-  async command(text, expected = 'OKAY') {
+  async query(text, expected = 'OKAY') {
     const bytes = encoder.encode(text);
     if (bytes.length > 64) throw Error('Fastboot command exceeds 64 bytes');
     this.trace(`→ ${text}`);
@@ -202,6 +202,10 @@ export class FastbootSession {
     const reply = await this.response();
     if (reply.type !== expected)
       throw Error(`Expected ${expected}, received ${reply.type}`);
+    return reply;
+  }
+  async command(text, expected = 'OKAY') {
+    const reply = await this.query(text, expected);
     if (text === 'getvar:max-download-size') {
       const limits = [...reply.info, reply.value]
         .map(
@@ -254,11 +258,13 @@ export class FastbootSession {
         this.signal.throwIfAborted();
         this.confirmedDevice = candidate;
       }
-      if (action === 'getvar' && args.length === 1 && /^[\w.-]+$/.test(args[0]))
-        return {
-          status: 0,
-          output: `${args[0]}: ${await this.command(`getvar:${args[0]}`)}\n`,
-        };
+      if (action === 'getvar' && args.length === 1 && /^[\w.-]+$/.test(args[0])) {
+        const reply = await this.query(`getvar:${args[0]}`);
+        // Bootloaders report the value in an INFO line and leave the final
+        // OKAY payload empty, so report both the way the fastboot CLI does.
+        const lines = [...reply.info, `${args[0]}: ${reply.value}`];
+        return { status: 0, output: `${lines.join('\n')}\n` };
+      }
       if (['continue', 'reboot'].includes(action) && !args.length) {
         await this.command(action);
         const previous = this.device;

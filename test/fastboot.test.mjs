@@ -192,3 +192,36 @@ test('informational replies are bounded per command', async () => {
   assert.equal(log.length, 128);
   assert.deepEqual(sent, ['getvar:version']);
 });
+
+test('getvar reports the value a bootloader sends in an INFO line', async () => {
+  const { session, sent } = wireSession([
+    'INFOmtd-size: 4M',
+    'INFO(bootloader) blk-size: universal',
+    'OKAY',
+  ]);
+  const answer = await session.execute(
+    ['fastboot', 'getvar', 'mtd-size'],
+    new Map(),
+  );
+  assert.deepEqual(answer, {
+    status: 0,
+    output: 'mtd-size: 4M\n(bootloader) blk-size: universal\nmtd-size: \n',
+  });
+  assert.deepEqual(sent, ['getvar:mtd-size']);
+});
+
+test('getvar reports an empty OKAY payload and a missing variable', async () => {
+  const { session } = wireSession(['OKAY']);
+  assert.deepEqual(
+    await session.execute(['fastboot', 'getvar', 'version'], new Map()),
+    { status: 0, output: 'version: \n' },
+  );
+  const failure = wireSession(['FAILunknown variable']);
+  assert.deepEqual(
+    await failure.session.execute(
+      ['fastboot', 'getvar', 'mtd-size'],
+      new Map(),
+    ),
+    { status: 1, output: "FAILED (remote: 'unknown variable')" },
+  );
+});
