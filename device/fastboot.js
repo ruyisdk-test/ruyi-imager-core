@@ -7,6 +7,58 @@ const encoder = new TextEncoder(),
 class RemoteFailure extends Error {}
 const maxInfoPackets = 128;
 
+function hex2(value) {
+  return value == null ? '??' : value.toString(16).padStart(2, '0');
+}
+
+function formatError(error) {
+  if (!error) return 'unknown';
+  const name = error.name ? `${error.name}: ` : '';
+  return `${name}${error.message ?? String(error)}`;
+}
+
+function hexPreview(view, limit = 64) {
+  if (!view) return 'null';
+  const bytes = new Uint8Array(
+    view.buffer,
+    view.byteOffset,
+    Math.min(view.byteLength, limit),
+  );
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join(
+    ' ',
+  );
+  return view.byteLength > limit ? `${hex} ...` : hex;
+}
+
+function describeDevice(device) {
+  if (!device) return 'null';
+  const vid = device.vendorId?.toString(16).padStart(4, '0') ?? '????';
+  const pid = device.productId?.toString(16).padStart(4, '0') ?? '????';
+  const activeCfg = device.configuration?.configurationValue ?? 'null';
+  const configs = (device.configurations ?? [])
+    .map((cfg) => {
+      const ifaces = (cfg.interfaces ?? [])
+        .map((iface) => {
+          const alts = (iface.alternates ?? [])
+            .map((alt) => {
+              const eps = (alt.endpoints ?? [])
+                .map(
+                  (ep) =>
+                    `${ep.direction}:${ep.type}#${ep.endpointNumber}(${ep.packetSize}B)`,
+                )
+                .join(',');
+              return `alt${alt.alternateSetting}[${hex2(alt.interfaceClass)}/${hex2(alt.interfaceSubclass)}/${hex2(alt.interfaceProtocol)} ${eps}]`;
+            })
+            .join('|');
+          return `if${iface.interfaceNumber}(claimed=${iface.claimed},curAlt=${iface.alternate?.alternateSetting ?? 'null'}){${alts}}`;
+        })
+        .join(';');
+      return `cfg${cfg.configurationValue}[${ifaces}]`;
+    })
+    .join(' ');
+  return `${vid}:${pid} mfg=${JSON.stringify(device.manufacturerName ?? '')} prod=${JSON.stringify(device.productName ?? '')} sn=${JSON.stringify(device.serialNumber ?? '')} usb=${device.usbVersionMajor ?? '?'}.${device.usbVersionMinor ?? '?'}.${device.usbVersionSubminor ?? '?'} cls=${hex2(device.deviceClass)}/${hex2(device.deviceSubclass)}/${hex2(device.deviceProtocol)} opened=${device.opened} activeCfg=${activeCfg} configs=[${configs}]`;
+}
+
 async function gzipSkipReason(session, file, compress) {
   if (!compress) return 'no matching gzip rule';
   if (!session.usb2Bulk) return 'USB 2 bulk connection not detected';
@@ -28,6 +80,9 @@ export class FastbootSession {
     this.label = 'Disconnected';
     this.acceptSelection = true;
     this.disconnect = (event) => {
+      this.debug(
+        `disconnect event: ${event.device?.vendorId?.toString(16) ?? '?'}:${event.device?.productId?.toString(16) ?? '?'} matched=${event.device === this.device} opened=${event.device?.opened}`,
+      );
       if (event.device === this.device) {
         this.device = null;
         this.limit = null;
@@ -35,6 +90,10 @@ export class FastbootSession {
       }
     };
     navigator.usb?.addEventListener('disconnect', this.disconnect);
+  }
+  debug(message) {
+    this.trace(`[DBG] USB ${message}`);
+    globalThis.console?.log?.(`[fastboot] ${message}`);
   }
   status(label) {
     this.label = label;
@@ -51,18 +110,36 @@ export class FastbootSession {
     if (!this.acceptSelection || this.selecting) return;
     this.selecting = true;
     try {
+      this.debug(
+        `select(): requestDevice(filter=${hex2(filter.classCode)}/${hex2(filter.subclassCode)}/${hex2(filter.protocolCode)})`,
+      );
       const device = await navigator.usb.requestDevice({ filters: [filter] });
+      this.debug(`select(): picked ${describeDevice(device)}`);
       this.signal.throwIfAborted();
-      if (this.device && this.device !== device) await this.device.close();
+      if (this.device && this.device !== device) {
+        this.debug('select(): closing previous device');
+        await this.device.close();
+      }
       await this.open(device);
+    } catch (error) {
+      this.debug(`select() failed: ${formatError(error)}`);
+      throw error;
     } finally {
       this.selecting = false;
       this.changed();
     }
   }
   async open(device) {
-    await device.open();
+    let stage = 'device.open';
+    this.debug(
+      `open(): start stage=${stage} ${describeDevice(device)}`,
+    );
     try {
+      await device.open();
+      this.debug(
+        `open(): device.open() ok opened=${device.opened} activeCfg=${device.configuration?.configurationValue ?? 'null'}`,
+      );
+      stage = 'match-interface';
       let match;
       for (const config of device.configurations)
         for (const iface of config.interfaces)
@@ -81,22 +158,48 @@ export class FastbootSession {
             if (input && output) match = { config, iface, alt, input, output };
           }
       if (!match) throw Error('No fastboot bulk interface on this device');
+      this.debug(
+        `open(): matched cfg=${match.config.configurationValue} iface=${match.iface.interfaceNumber} alt=${match.alt.alternateSetting} IN=EP${match.input.endpointNumber}(${match.input.packetSize}B) OUT=EP${match.output.endpointNumber}(${match.output.packetSize}B)`,
+      );
+      stage = 'selectConfiguration';
       if (
         device.configuration?.configurationValue !==
         match.config.configurationValue
-      )
+      ) {
+        this.debug(
+          `open(): calling selectConfiguration(${match.config.configurationValue}) (current=${device.configuration?.configurationValue ?? 'null'})`,
+        );
         await device.selectConfiguration(match.config.configurationValue);
+        this.debug(
+          `open(): selectConfiguration ok activeCfg=${device.configuration?.configurationValue ?? 'null'}`,
+        );
+      } else {
+        this.debug(
+          `open(): selectConfiguration skipped (already ${device.configuration?.configurationValue})`,
+        );
+      }
+      stage = 'claimInterface';
+      this.debug(`open(): calling claimInterface(${match.iface.interfaceNumber})`);
       await device.claimInterface(match.iface.interfaceNumber);
-      if (
-        match.alt.alternateSetting !==
-        device.configuration.interfaces.find(
-          (item) => item.interfaceNumber === match.iface.interfaceNumber,
-        ).alternate.alternateSetting
-      )
+      this.debug(`open(): claimInterface(${match.iface.interfaceNumber}) ok`);
+      stage = 'selectAlternateInterface';
+      const currentAlt = device.configuration.interfaces.find(
+        (item) => item.interfaceNumber === match.iface.interfaceNumber,
+      ).alternate.alternateSetting;
+      if (match.alt.alternateSetting !== currentAlt) {
+        this.debug(
+          `open(): calling selectAlternateInterface(${match.iface.interfaceNumber}, ${match.alt.alternateSetting}) (current=${currentAlt})`,
+        );
         await device.selectAlternateInterface(
           match.iface.interfaceNumber,
           match.alt.alternateSetting,
         );
+        this.debug('open(): selectAlternateInterface ok');
+      } else {
+        this.debug(
+          `open(): selectAlternateInterface skipped (already ${currentAlt})`,
+        );
+      }
       this.signal.throwIfAborted();
       this.device = device;
       this.lastDevice = device;
@@ -113,6 +216,9 @@ export class FastbootSession {
         `USB bulk: IN ${this.input} (${match.input.packetSize ?? '?'} B), OUT ${this.output} (${match.output.packetSize ?? '?'} B)`,
       );
     } catch (error) {
+      this.debug(
+        `open(): FAILED at stage=${stage}: ${formatError(error)} (opened=${device.opened}, activeCfg=${device.configuration?.configurationValue ?? 'null'})`,
+      );
       await device.close().catch(() => {});
       throw error;
     }
@@ -126,14 +232,21 @@ export class FastbootSession {
     );
     const deadline = Date.now() + 120000;
     let lastError;
+    let lastScan;
     while (!this.device?.opened) {
       this.signal.throwIfAborted();
       if (Date.now() > deadline) throw Error('Timed out waiting for the board');
       const previous = this.lastDevice;
-      const authorized =
-        previous &&
-        !this.selecting &&
-        (await navigator.usb.getDevices()).includes(previous);
+      const devices =
+        previous && !this.selecting ? await navigator.usb.getDevices() : [];
+      const authorized = Boolean(previous && devices.includes(previous));
+      if (previous && !this.selecting) {
+        const scan = `${devices.length}:${devices.map((d) => `${d.vendorId.toString(16)}:${d.productId.toString(16)}(opened=${d.opened},same=${d === previous})`).join(',')}`;
+        if (scan !== lastScan) {
+          this.debug(`ready(): getDevices -> ${scan}`);
+          lastScan = scan;
+        }
+      }
       if (
         authorized &&
         !this.selecting &&
@@ -161,24 +274,65 @@ export class FastbootSession {
     this.signal.throwIfAborted();
     if (this.confirmedDevice && this.device !== this.confirmedDevice)
       throw Error('USB target changed before transfer');
-    const result = await this.device.transferOut(this.output, bytes);
+    const started = Date.now();
+    let result;
+    try {
+      result = await this.device.transferOut(this.output, bytes);
+    } catch (error) {
+      this.debug(
+        `transferOut(EP${this.output}, ${bytes.byteLength}B) THREW after ${Date.now() - started}ms: ${formatError(error)} (opened=${this.device?.opened}, activeCfg=${this.device?.configuration?.configurationValue ?? 'null'})`,
+      );
+      throw error;
+    }
+    const elapsed = Date.now() - started;
+    if (
+      bytes.byteLength <= 64 ||
+      result.status !== 'ok' ||
+      result.bytesWritten !== bytes.byteLength ||
+      elapsed > 500
+    ) {
+      this.debug(
+        `transferOut(EP${this.output}, ${bytes.byteLength}B) -> status=${result.status} written=${result.bytesWritten} (${elapsed}ms)`,
+      );
+    }
     if (result.status !== 'ok' || result.bytesWritten !== bytes.byteLength)
-      throw Error('Incomplete USB write');
+      throw Error(
+        `Incomplete USB write (status=${result.status}, written=${result.bytesWritten}/${bytes.byteLength})`,
+      );
   }
   async response() {
     const info = [];
     for (;;) {
       this.signal.throwIfAborted();
-      const result = await this.device.transferIn(this.input, 64);
+      const started = Date.now();
+      this.debug(
+        `transferIn(EP${this.input}, 64B) start (opened=${this.device?.opened}, activeCfg=${this.device?.configuration?.configurationValue ?? 'null'})`,
+      );
+      let result;
+      try {
+        result = await this.device.transferIn(this.input, 64);
+      } catch (error) {
+        this.debug(
+          `transferIn(EP${this.input}, 64B) THREW after ${Date.now() - started}ms: ${formatError(error)} (opened=${this.device?.opened}, activeCfg=${this.device?.configuration?.configurationValue ?? 'null'})`,
+        );
+        throw error;
+      }
+      const elapsed = Date.now() - started;
+      const len = result.data?.byteLength ?? -1;
+      const packet = result.data ? decoder.decode(result.data) : '';
+      this.debug(
+        `transferIn(EP${this.input}, 64B) -> status=${result.status} len=${len} (${elapsed}ms) hex=[${hexPreview(result.data)}] text=${JSON.stringify(packet)}`,
+      );
       if (
         result.status !== 'ok' ||
         !result.data ||
         result.data.byteLength < 4 ||
         result.data.byteLength > 64
       )
-        throw Error('Invalid fastboot reply');
-      const packet = decoder.decode(result.data),
-        type = packet.slice(0, 4),
+        throw Error(
+          `Invalid fastboot reply (status=${result.status}, len=${len})`,
+        );
+      const type = packet.slice(0, 4),
         value = packet.slice(4).replace(/\0+$/, '');
       this.trace(`← ${type}${value ? ` ${value}` : ''}`);
       if (type === 'INFO' || type === 'TEXT') {
@@ -232,8 +386,26 @@ export class FastbootSession {
     const accepted = await this.command(`download:${size}`, 'DATA');
     if (!/^[\da-f]{8}$/i.test(accepted) || parseInt(accepted, 16) !== file.size)
       throw Error('Device accepted a different download size');
-    for (let offset = 0; offset < file.size; offset += 1048576)
-      await this.send(await file.slice(offset, offset + 1048576).arrayBuffer());
+    const chunkSize = 1048576;
+    const totalChunks = Math.ceil(file.size / chunkSize);
+    const started = Date.now();
+    this.debug(
+      `download(): sending ${file.size}B in ${totalChunks} chunks (chunkSize=${chunkSize}B)`,
+    );
+    let chunkIndex = 0;
+    for (let offset = 0; offset < file.size; offset += chunkSize) {
+      chunkIndex++;
+      const buf = await file.slice(offset, offset + chunkSize).arrayBuffer();
+      if (chunkIndex === 1 || chunkIndex === totalChunks) {
+        this.debug(
+          `download(): chunk ${chunkIndex}/${totalChunks} offset=${offset} len=${buf.byteLength}`,
+        );
+      }
+      await this.send(buf);
+    }
+    this.debug(
+      `download(): all ${file.size}B sent in ${Date.now() - started}ms, awaiting OKAY`,
+    );
     if ((await this.response()).type !== 'OKAY')
       throw Error('Device did not accept the download');
   }

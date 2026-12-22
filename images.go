@@ -13,6 +13,7 @@ import (
 	"math"
 	"strings"
 	"syscall/js"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/pierrec/lz4/v4"
@@ -22,8 +23,23 @@ import (
 const bufferSize = 1024 * 1024
 
 type blobReader struct {
-	blob js.Value
-	size int64
+	blob  js.Value
+	size  int64
+	host  js.Value
+	debug bool
+	reads *int
+}
+
+func debugLog(host js.Value, enabled bool, message string) {
+	if !enabled {
+		return
+	}
+	if console := js.Global().Get("console"); console.Truthy() {
+		console.Call("log", "[wasm] "+message)
+	}
+	if host.Truthy() {
+		host.Call("log", "D", "[DBG] "+message)
+	}
 }
 
 type outputWriter struct{ host js.Value }
@@ -59,11 +75,26 @@ func (reader blobReader) ReadAt(buffer []byte, offset int64) (int, error) {
 	if offset >= reader.size {
 		return 0, io.EOF
 	}
+	readIndex := 0
+	if reader.reads != nil {
+		*reader.reads++
+		readIndex = *reader.reads
+	}
+	end := min(reader.size, offset+int64(len(buffer)))
+	if reader.debug && readIndex <= 3 {
+		debugLog(reader.host, true, fmt.Sprintf("ReadAt #%d start offset=%d end=%d len=%d", readIndex, offset, end, end-offset))
+	}
+	started := time.Now()
 	data, err := await(reader.blob.Call("slice", float64(offset), float64(offset+int64(len(buffer)))).Call("arrayBuffer"))
+	elapsed := time.Since(started)
 	if err != nil {
+		debugLog(reader.host, reader.debug, fmt.Sprintf("ReadAt #%d ERROR offset=%d len=%d dur=%dms err=%v", readIndex, offset, end-offset, elapsed.Milliseconds(), err))
 		return 0, err
 	}
 	count := js.CopyBytesToGo(buffer, js.Global().Get("Uint8Array").New(data))
+	if reader.debug && (readIndex <= 3 || elapsed >= 500*time.Millisecond) {
+		debugLog(reader.host, true, fmt.Sprintf("ReadAt #%d done offset=%d count=%d dur=%dms", readIndex, offset, count, elapsed.Milliseconds()))
+	}
 	if count < len(buffer) {
 		return count, io.EOF
 	}
@@ -72,7 +103,7 @@ func (reader blobReader) ReadAt(buffer []byte, offset int64) (int, error) {
 
 func gzipChunk(job js.Value) (js.Value, error) {
 	blob := job.Get("file")
-	source := blobReader{blob, int64(blob.Get("size").Float())}
+	source := blobReader{blob: blob, size: int64(blob.Get("size").Float())}
 	var compressed bytes.Buffer
 	writer, err := gzip.NewWriterLevel(&compressed, job.Get("level").Int())
 	if err != nil {
@@ -91,14 +122,55 @@ func gzipChunk(job js.Value) (js.Value, error) {
 
 func processImage(job, host js.Value) (any, error) {
 	blob := job.Get("file")
-	source := blobReader{blob, int64(blob.Get("size").Float())}
+	debug := job.Get("debug").Truthy()
+	reads := 0
+	source := blobReader{
+		blob:  blob,
+		size:  int64(blob.Get("size").Float()),
+		host:  host,
+		debug: debug,
+		reads: &reads,
+	}
 	section := io.NewSectionReader(source, 0, source.size)
 	if job.Get("kind").String() == "hash" {
+		started := time.Now()
+		debugLog(host, debug, fmt.Sprintf("hash start size=%d buffer=%d", source.size, bufferSize))
 		digest := sha256.New()
-		if _, err := io.CopyBuffer(digest, section, make([]byte, bufferSize)); err != nil {
-			return nil, err
+		progress := &extractionProgress{host: host, total: uint64(source.size)}
+		buf := make([]byte, bufferSize)
+		var done int64
+		lastReport := started
+		for {
+			n, readErr := section.Read(buf)
+			if n > 0 {
+				digest.Write(buf[:n])
+				progress.Write(buf[:n])
+				done += int64(n)
+				if debug && (time.Since(lastReport) >= 2*time.Second || done == source.size) {
+					elapsed := time.Since(started)
+					mbps := 0.0
+					if elapsed > 0 {
+						mbps = float64(done) / (1024 * 1024) / elapsed.Seconds()
+					}
+					pct := 100
+					if source.size > 0 {
+						pct = int(float64(done) / float64(source.size) * 100)
+					}
+					debugLog(host, true, fmt.Sprintf("hash progress %d/%d (%d%%) reads=%d elapsed=%dms speed=%.2f MiB/s", done, source.size, pct, reads, elapsed.Milliseconds(), mbps))
+					lastReport = time.Now()
+				}
+			}
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				debugLog(host, debug, fmt.Sprintf("hash ERROR after done=%d reads=%d err=%v", done, reads, readErr))
+				return nil, readErr
+			}
 		}
-		return hex.EncodeToString(digest.Sum(nil)), nil
+		sum := hex.EncodeToString(digest.Sum(nil))
+		debugLog(host, debug, fmt.Sprintf("hash done size=%d reads=%d elapsed=%dms sha256=%s...", source.size, reads, time.Since(started).Milliseconds(), sum[:min(12, len(sum))]))
+		return sum, nil
 	}
 	name := job.Get("name").String()
 	progress := &extractionProgress{host: host, total: uint64(source.size)}

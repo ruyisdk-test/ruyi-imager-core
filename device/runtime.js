@@ -38,7 +38,17 @@ export class ProvisionRuntime {
       task.completion = data;
       this.settle(data.id, task);
     };
-    this.worker.onerror = (event) => this.dispose(event.message);
+    this.worker.onerror = (event) => {
+      const detail = `${event.message || 'Worker error'} (${event.filename || '?'}:${event.lineno || 0}:${event.colno || 0})`;
+      trace(`[DBG] Worker onerror: ${detail}`);
+      globalThis.console?.error?.('[runtime] Worker onerror:', detail, event);
+      this.dispose(event.message);
+    };
+    this.worker.onmessageerror = (event) => {
+      trace('[DBG] Worker onmessageerror');
+      globalThis.console?.error?.('[runtime] Worker onmessageerror:', event);
+      this.dispose('Worker message error');
+    };
     const onAbort = () => this.dispose();
     signal.addEventListener('abort', onAbort);
     this.unbind = () => signal.removeEventListener('abort', onAbort);

@@ -47,8 +47,21 @@ self.onmessage = async ({ data }) => {
     return;
   }
   const { id, runtimeURL, api, job } = data;
+  const debug = Boolean(job?.debug);
   let writer;
   try {
+    if (debug) {
+      globalThis.console?.log?.(
+        `[worker] job#${id} start kind=${job.kind}`,
+        job.file
+          ? {
+              name: job.file.name,
+              size: job.file.size,
+              type: job.file.type,
+            }
+          : undefined,
+      );
+    }
     await (runtime ??= initialize(runtimeURL));
     const snapshot =
       job.kind === 'preview' ? new Map() : snapshots.get(job.snapshot);
@@ -104,6 +117,9 @@ self.onmessage = async ({ data }) => {
       },
     };
     const result = await runProvisionTask(job, host);
+    if (debug) {
+      globalThis.console?.log?.(`[worker] job#${id} done kind=${job.kind}`);
+    }
     if (job.kind === 'preview') {
       snapshots.set(id, snapshot);
       result.snapshot = id;
@@ -113,6 +129,10 @@ self.onmessage = async ({ data }) => {
       result instanceof Uint8Array ? [result.buffer] : [],
     );
   } catch (error) {
+    globalThis.console?.error?.(
+      `[worker] job#${id} failed kind=${job?.kind}:`,
+      error,
+    );
     if (writer) await writer.abort().catch(() => {});
     self.postMessage({ id, error: String(error) });
   }
