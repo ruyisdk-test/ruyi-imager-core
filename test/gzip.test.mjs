@@ -1,5 +1,5 @@
 import { FastbootSession } from '../device/fastboot.js';
-import { packageFastboot } from '../device/spacemit.js';
+import { gzipPayloads, packageFastboot } from '../device/spacemit.js';
 import '../.test-static/device-runtime/wasm_exec.js';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
@@ -339,4 +339,16 @@ test('gzip payloads use device max-download-size beyond 16 MiB without splitting
   const decompressed = gunzipSync(payloads[1]);
   assert.equal(decompressed.length, raw.length);
   assert.ok(decompressed.equals(raw));
+});
+
+test('gzipPayloads falls back cleanly if a cached runtime returns Uint8Array', async () => {
+  const raw = randomBytes(limit * 2 + 123);
+  const blocks = [];
+  for await (const payload of gzipPayloads(new Blob([raw]), limit, (slice) =>
+    runProvisionTask({ kind: 'gzip', file: slice, level: 5 }, {}),
+  )) {
+    assert.ok(payload.size <= limit);
+    blocks.push(gunzipSync(Buffer.from(await payload.arrayBuffer())));
+  }
+  assert.deepEqual(Buffer.concat(blocks), raw);
 });

@@ -5,7 +5,9 @@ let sequence = 0;
 
 async function initialize(runtimeURL) {
   const go = new Go();
-  const response = await fetch(`${runtimeURL}device.wasm`);
+  const response = await fetch(`${runtimeURL}device.wasm`, {
+    cache: 'no-cache',
+  });
   if (!response.ok) throw new Error(`Runtime download: ${response.status}`);
   const { instance } = await WebAssembly.instantiate(
     await response.arrayBuffer(),

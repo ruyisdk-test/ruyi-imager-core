@@ -36,25 +36,41 @@ export async function packageFastboot(usb, runtime, strategy, paths, files) {
 
 export async function* gzipPayloads(file, limit, compress) {
   const alignment = 4096;
-  const rawLimit =
-    Math.floor(Math.min(limit, 256 * 1024 * 1024) / alignment) * alignment;
-  const compressedLimit = Math.min(limit, 128 * 1024 * 1024);
+  const rawLimit = Math.floor(limit / alignment) * alignment;
   if (!rawLimit) throw Error('Fastboot download limit is too small for gzip');
-  const nextChunk = (offset) =>
-    compress(file, { offset, rawLimit, limit: compressedLimit });
-  let offset = 0;
-  let pending = file.size > 0 ? nextChunk(0) : null;
-  try {
-    while (pending) {
-      const { parts, consumed } = await pending;
-      pending = null;
+  const produce = async (offset) => {
+    let length = Math.min(rawLimit, file.size - offset);
+    for (;;) {
+      if (!length) throw Error('Fastboot download limit is too small for gzip');
+      const result = await compress(file.slice(offset, offset + length), {
+        offset: 0,
+        rawLimit: length,
+        limit,
+      });
+      if (result instanceof Uint8Array) {
+        if (result.byteLength <= limit) {
+          return { blob: new Blob([result]), consumed: length };
+        }
+        length = Math.floor(length / 2 / alignment) * alignment;
+        continue;
+      }
+      const { parts, consumed } = result ?? {};
       if (!consumed)
         throw Error('Fastboot download limit is too small for gzip');
-      offset += consumed;
       const blob = new Blob(parts);
       if (blob.size > limit)
         throw Error('Fastboot download limit is too small for gzip');
-      if (offset < file.size) pending = nextChunk(offset);
+      return { blob, consumed };
+    }
+  };
+  let offset = 0;
+  let pending = file.size > 0 ? produce(0) : null;
+  try {
+    while (pending) {
+      const { blob, consumed } = await pending;
+      pending = null;
+      offset += consumed;
+      if (offset < file.size) pending = produce(offset);
       yield blob;
     }
   } finally {
