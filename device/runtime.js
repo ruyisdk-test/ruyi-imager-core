@@ -40,12 +40,12 @@ export class ProvisionRuntime {
     };
     this.worker.onerror = (event) => {
       const detail = `${event.message || 'Worker error'} (${event.filename || '?'}:${event.lineno || 0}:${event.colno || 0})`;
-      trace(`[DBG] Worker onerror: ${detail}`);
+      trace(`Worker error: ${detail}`);
       globalThis.console?.error?.('[runtime] Worker onerror:', detail, event);
       this.dispose(event.message);
     };
     this.worker.onmessageerror = (event) => {
-      trace('[DBG] Worker onmessageerror');
+      trace('Worker message error');
       globalThis.console?.error?.('[runtime] Worker onmessageerror:', event);
       this.dispose('Worker message error');
     };

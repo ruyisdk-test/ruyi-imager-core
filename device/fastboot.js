@@ -79,6 +79,7 @@ export class FastbootSession {
     this.signal = signal;
     this.label = 'Disconnected';
     this.acceptSelection = true;
+    this.debugEnabled = false;
     this.disconnect = (event) => {
       this.debug(
         `disconnect event: ${event.device?.vendorId?.toString(16) ?? '?'}:${event.device?.productId?.toString(16) ?? '?'} matched=${event.device === this.device} opened=${event.device?.opened}`,
@@ -93,6 +94,7 @@ export class FastbootSession {
     navigator.usb?.addEventListener('disconnect', this.disconnect);
   }
   debug(message) {
+    if (!this.debugEnabled) return;
     this.trace(`[DBG] USB ${message}`);
     globalThis.console?.log?.(`[fastboot] ${message}`);
   }
