@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { gunzipSync } from 'node:zlib';
+import { crc32, deflateRawSync, gunzipSync } from 'node:zlib';
 
 const go = new Go();
 const { instance } = await WebAssembly.instantiate(
@@ -93,6 +93,73 @@ test('ZIP progress counts only selected output and completes after the last clos
     /disk full/,
   );
   assert.deepEqual(events, ['a', 25]);
+});
+
+test('ZIP extraction coalesces small flate reads into window reads', async () => {
+  const raw = randomBytes(128 * 1024);
+  const compressed = deflateRawSync(raw);
+  const name = Buffer.from('disk.img');
+  const crc = crc32(raw);
+
+  const local = Buffer.alloc(30 + name.length);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(8, 8);
+  local.writeUInt32LE(crc, 14);
+  local.writeUInt32LE(compressed.length, 18);
+  local.writeUInt32LE(raw.length, 22);
+  local.writeUInt16LE(name.length, 26);
+  name.copy(local, 30);
+
+  const cd = Buffer.alloc(46 + name.length);
+  cd.writeUInt32LE(0x02014b50, 0);
+  cd.writeUInt16LE(20, 4);
+  cd.writeUInt16LE(20, 6);
+  cd.writeUInt16LE(8, 10);
+  cd.writeUInt32LE(crc, 16);
+  cd.writeUInt32LE(compressed.length, 20);
+  cd.writeUInt32LE(raw.length, 24);
+  cd.writeUInt16LE(name.length, 28);
+  name.copy(cd, 46);
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(local.length + compressed.length, 16);
+
+  const blob = new Blob([local, compressed, cd, eocd]);
+  let slices = 0;
+  const countingFile = {
+    size: blob.size,
+    slice(start, end) {
+      slices++;
+      return blob.slice(start, end);
+    },
+  };
+  const chunks = [];
+  const found = await runProvisionTask(
+    {
+      kind: 'extract',
+      name: 'large.zip',
+      file: countingFile,
+      wanted: ['disk.img'],
+    },
+    {
+      open: async () => {},
+      write: async (bytes) => {
+        chunks.push(Buffer.from(bytes));
+      },
+      close: async () => {},
+      progress: () => {},
+    },
+  );
+  assert.deepEqual(found, ['disk.img']);
+  assert.deepEqual(Buffer.concat(chunks), raw);
+  // Without read-ahead caching, 128 KiB compressed data triggers 32+ 4 KiB
+  // flate ReadAt calls; with the 4 MiB cache window it needs only a few slices.
+  assert.ok(slices <= 4, `expected <= 4 blob slices, got ${slices}`);
 });
 const limit = 16384;
 const paths = { gpt: 'layout.json', rootfs: 'root.ext4' };

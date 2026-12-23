@@ -20,7 +20,7 @@ import (
 	"github.com/ulikunitz/xz"
 )
 
-const bufferSize = 1024 * 1024
+const bufferSize = 4 * 1024 * 1024
 
 type blobReader struct {
 	blob  js.Value
@@ -28,6 +28,61 @@ type blobReader struct {
 	host  js.Value
 	debug bool
 	reads *int
+}
+
+// cachedReaderAt coalesces small ReadAt calls (such as archive/zip's 4 KiB
+// flate reads) into large sequential window reads so JS/WASM/SAF crossings
+// stay proportional to fileSize/window instead of fileSize/4KiB.
+type cachedReaderAt struct {
+	source io.ReaderAt
+	size   int64
+	window int
+	offset int64
+	data   []byte
+}
+
+func (c *cachedReaderAt) fill(off int64) error {
+	remaining := c.size - off
+	want := int(min(int64(c.window), remaining))
+	if cap(c.data) < want {
+		c.data = make([]byte, want)
+	} else {
+		c.data = c.data[:want]
+	}
+	n, err := c.source.ReadAt(c.data, off)
+	c.offset = off
+	c.data = c.data[:n]
+	if err != nil && err != io.EOF {
+		return err
+	}
+	return nil
+}
+
+func (c *cachedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("negative offset %d", off)
+	}
+	if off >= c.size {
+		return 0, io.EOF
+	}
+	total := 0
+	for total < len(p) && off < c.size {
+		if off < c.offset || off >= c.offset+int64(len(c.data)) {
+			if err := c.fill(off); err != nil {
+				return total, err
+			}
+			if len(c.data) == 0 {
+				return total, io.EOF
+			}
+		}
+		n := copy(p[total:], c.data[off-c.offset:])
+		total += n
+		off += int64(n)
+	}
+	if total < len(p) {
+		return total, io.EOF
+	}
+	return total, nil
 }
 
 func debugLog(host js.Value, enabled bool, message string) {
@@ -207,7 +262,8 @@ func processImage(job, host js.Value) (any, error) {
 	}
 	switch {
 	case strings.HasSuffix(name, ".zip"):
-		archive, err := zip.NewReader(source, source.size)
+		cached := &cachedReaderAt{source: source, size: source.size, window: bufferSize}
+		archive, err := zip.NewReader(cached, source.size)
 		if err != nil {
 			return nil, err
 		}
@@ -298,5 +354,6 @@ func processImage(job, host js.Value) (any, error) {
 		}
 	}
 	host.Call("progress", 100)
+	debugLog(host, debug, fmt.Sprintf("extract done name=%s reads=%d", name, reads))
 	return found, nil
 }
