@@ -22,7 +22,8 @@ export async function packageFastboot(usb, runtime, strategy, paths, files) {
       usb.trace?.(`GPT ${partition}: ${path}, gzip-${entry.level}`);
     const compress =
       entry && entry.path === path
-        ? (file) => runtime.run({ kind: 'gzip', file, level: entry.level })
+        ? (file, options = {}) =>
+            runtime.run({ kind: 'gzip', file, level: entry.level, ...options })
         : undefined;
     const result = await usb.execute(argv, files, compress);
     if (action === 'flash' && (partition === 'gpt' || partition === 'mtd'))
@@ -35,19 +36,28 @@ export async function packageFastboot(usb, runtime, strategy, paths, files) {
 
 export async function* gzipPayloads(file, limit, compress) {
   const alignment = 4096;
-  const capacity =
-    Math.floor(Math.min(limit, 16 * 1024 * 1024) / alignment) * alignment;
-  for (let offset = 0; offset < file.size; ) {
-    let length = Math.min(capacity, file.size - offset);
-    for (;;) {
-      if (!length) throw Error('Fastboot download limit is too small for gzip');
-      const bytes = await compress(file.slice(offset, offset + length));
-      if (bytes.byteLength <= limit) {
-        yield new Blob([bytes]);
-        offset += length;
-        break;
-      }
-      length = Math.floor(length / 2 / alignment) * alignment;
+  const rawLimit =
+    Math.floor(Math.min(limit, 256 * 1024 * 1024) / alignment) * alignment;
+  const compressedLimit = Math.min(limit, 128 * 1024 * 1024);
+  if (!rawLimit) throw Error('Fastboot download limit is too small for gzip');
+  const nextChunk = (offset) =>
+    compress(file, { offset, rawLimit, limit: compressedLimit });
+  let offset = 0;
+  let pending = file.size > 0 ? nextChunk(0) : null;
+  try {
+    while (pending) {
+      const { parts, consumed } = await pending;
+      pending = null;
+      if (!consumed)
+        throw Error('Fastboot download limit is too small for gzip');
+      offset += consumed;
+      const blob = new Blob(parts);
+      if (blob.size > limit)
+        throw Error('Fastboot download limit is too small for gzip');
+      if (offset < file.size) pending = nextChunk(offset);
+      yield blob;
     }
+  } finally {
+    pending?.catch(() => {});
   }
 }

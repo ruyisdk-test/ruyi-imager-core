@@ -124,10 +124,13 @@ self.onmessage = async ({ data }) => {
       snapshots.set(id, snapshot);
       result.snapshot = id;
     }
-    self.postMessage(
-      { id, result },
-      result instanceof Uint8Array ? [result.buffer] : [],
-    );
+    const transfer =
+      result instanceof Uint8Array
+        ? [result.buffer]
+        : Array.isArray(result?.parts)
+          ? result.parts.map((part) => part.buffer)
+          : [];
+    self.postMessage({ id, result }, transfer);
   } catch (error) {
     globalThis.console?.error?.(
       `[worker] job#${id} failed kind=${job?.kind}:`,

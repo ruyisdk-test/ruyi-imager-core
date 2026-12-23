@@ -168,7 +168,12 @@ const layout = {
   partitions: [{ name: 'rootfs', image: paths.rootfs, compress: 'gzip-5' }],
 };
 
-async function fixture(packetSize, raw, strategy = 'spacemit-k3-v1') {
+async function fixture(
+  packetSize,
+  raw,
+  strategy = 'spacemit-k3-v1',
+  downloadLimit = limit,
+) {
   const trace = [];
   const usb = new FastbootSession(
     () => {},
@@ -207,13 +212,13 @@ async function fixture(packetSize, raw, strategy = 'spacemit-k3-v1') {
     levels = [];
   usb.command = async (command) => {
     commands.push(command);
-    if (command === 'getvar:max-download-size') return String(limit);
+    if (command === 'getvar:max-download-size') return String(downloadLimit);
     if (device.failAt === payloads.length && command.startsWith('flash:'))
       throw Error('USB disconnected');
     return '';
   };
   usb.download = async (file) => {
-    assert.ok(file.size <= limit);
+    assert.ok(file.size <= downloadLimit);
     payloads.push(Buffer.from(await file.arrayBuffer()));
   };
   const runtime = {
@@ -314,4 +319,24 @@ test('lost flash acknowledgement stops gzip without resending the block', async 
     commands.filter((command) => command === 'flash:rootfs').length,
     2,
   );
+});
+
+test('gzip payloads use device max-download-size beyond 16 MiB without splitting unnecessarily', async () => {
+  const bigLimit = 32 * 1024 * 1024;
+  const raw = Buffer.alloc(24 * 1024 * 1024, 0x5a);
+  const { flash, payloads, commands } = await fixture(
+    512,
+    raw,
+    'spacemit-k1-v1',
+    bigLimit,
+  );
+  await flash('gpt', paths.gpt);
+  await flash('rootfs', paths.rootfs);
+  assert.equal(
+    commands.filter((command) => command === 'flash:rootfs').length,
+    1,
+  );
+  const decompressed = gunzipSync(payloads[1]);
+  assert.equal(decompressed.length, raw.length);
+  assert.ok(decompressed.equals(raw));
 });

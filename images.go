@@ -5,7 +5,6 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -15,6 +14,7 @@ import (
 	"syscall/js"
 	"time"
 
+	"github.com/klauspost/compress/gzip"
 	"github.com/klauspost/compress/zstd"
 	"github.com/pierrec/lz4/v4"
 	"github.com/ulikunitz/xz"
@@ -156,23 +156,161 @@ func (reader blobReader) ReadAt(buffer []byte, offset int64) (int, error) {
 	return count, nil
 }
 
+const (
+	gzipAlignment = 4096
+	gzipMargin    = 128
+)
+
+type jsSlabWriter struct {
+	parts js.Value
+	buf   []byte
+	total int
+}
+
+func (w *jsSlabWriter) emit(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	arr := js.Global().Get("Uint8Array").New(len(data))
+	js.CopyBytesToJS(arr, data)
+	w.parts.Call("push", arr)
+}
+
+func (w *jsSlabWriter) Write(p []byte) (int, error) {
+	w.total += len(p)
+	remaining := p
+	for len(remaining) > 0 {
+		space := cap(w.buf) - len(w.buf)
+		if space == 0 {
+			w.emit(w.buf)
+			w.buf = w.buf[:0]
+			space = cap(w.buf)
+		}
+		n := min(space, len(remaining))
+		w.buf = append(w.buf, remaining[:n]...)
+		remaining = remaining[n:]
+	}
+	return len(p), nil
+}
+
+func (w *jsSlabWriter) flush() {
+	if len(w.buf) > 0 {
+		w.emit(w.buf)
+		w.buf = w.buf[:0]
+	}
+}
+
+func deflateWorstCase(n int64) int64 {
+	return n + (n/16384+1)*5 + 32
+}
+
 func gzipChunk(job js.Value) (js.Value, error) {
 	blob := job.Get("file")
-	source := blobReader{blob: blob, size: int64(blob.Get("size").Float())}
-	var compressed bytes.Buffer
-	writer, err := gzip.NewWriterLevel(&compressed, job.Get("level").Int())
+	size := int64(blob.Get("size").Float())
+	source := blobReader{blob: blob, size: size}
+	level := job.Get("level").Int()
+
+	limitVal := job.Get("limit")
+	if limitVal.IsUndefined() || limitVal.IsNull() || limitVal.Float() <= 0 {
+		var compressed bytes.Buffer
+		writer, err := gzip.NewWriterLevel(&compressed, level)
+		if err != nil {
+			return js.Undefined(), err
+		}
+		if _, err = io.CopyBuffer(writer, io.NewSectionReader(source, 0, source.size), make([]byte, bufferSize)); err != nil {
+			return js.Undefined(), err
+		}
+		if err = writer.Close(); err != nil {
+			return js.Undefined(), err
+		}
+		data := js.Global().Get("Uint8Array").New(compressed.Len())
+		js.CopyBytesToJS(data, compressed.Bytes())
+		return data, nil
+	}
+
+	compressedLimit := int64(limitVal.Float())
+	offset := int64(0)
+	if offsetVal := job.Get("offset"); !offsetVal.IsUndefined() && !offsetVal.IsNull() {
+		offset = int64(offsetVal.Float())
+	}
+	rawLimit := compressedLimit
+	if rawVal := job.Get("rawLimit"); !rawVal.IsUndefined() && !rawVal.IsNull() && rawVal.Float() > 0 {
+		rawLimit = int64(rawVal.Float())
+	}
+	remainingFile := size - offset
+	if remainingFile <= 0 {
+		return js.Undefined(), fmt.Errorf("gzip offset %d out of range for size %d", offset, size)
+	}
+	maxRaw := min(remainingFile, rawLimit)
+
+	slabCap := int(min(int64(bufferSize), max(compressedLimit, gzipAlignment)))
+	slab := &jsSlabWriter{
+		parts: js.Global().Get("Array").New(),
+		buf:   make([]byte, 0, slabCap),
+	}
+	writer, err := gzip.NewWriterLevel(slab, level)
 	if err != nil {
 		return js.Undefined(), err
 	}
-	if _, err = io.CopyBuffer(writer, io.NewSectionReader(source, 0, source.size), make([]byte, bufferSize)); err != nil {
+
+	readBuf := make([]byte, int(min(int64(bufferSize), maxRaw)))
+	section := io.NewSectionReader(source, offset, maxRaw)
+	var consumed, unflushed int64
+	for consumed < maxRaw {
+		left := maxRaw - consumed
+		step := min(int64(len(readBuf)), left)
+		if offset+consumed+step < size && step >= gzipAlignment {
+			step = (step / gzipAlignment) * gzipAlignment
+		}
+		if int64(slab.total)+deflateWorstCase(unflushed+step)+gzipMargin > compressedLimit {
+			if unflushed > 0 {
+				if err := writer.Flush(); err != nil {
+					return js.Undefined(), err
+				}
+				unflushed = 0
+			}
+			budget := compressedLimit - int64(slab.total) - gzipMargin
+			if budget <= 32 {
+				break
+			}
+			safeRaw := budget - (budget/16384+1)*5 - 32
+			if safeRaw <= 0 {
+				break
+			}
+			if step > safeRaw {
+				step = (safeRaw / gzipAlignment) * gzipAlignment
+			}
+			if step <= 0 {
+				break
+			}
+		}
+		n, readErr := io.ReadFull(section, readBuf[:step])
+		if n > 0 {
+			if _, err := writer.Write(readBuf[:n]); err != nil {
+				return js.Undefined(), err
+			}
+			consumed += int64(n)
+			unflushed += int64(n)
+		}
+		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
+			break
+		}
+		if readErr != nil {
+			return js.Undefined(), readErr
+		}
+	}
+	if err := writer.Close(); err != nil {
 		return js.Undefined(), err
 	}
-	if err = writer.Close(); err != nil {
-		return js.Undefined(), err
+	slab.flush()
+	if consumed == 0 || int64(slab.total) > compressedLimit {
+		return js.Undefined(), fmt.Errorf("Fastboot download limit is too small for gzip")
 	}
-	data := js.Global().Get("Uint8Array").New(compressed.Len())
-	js.CopyBytesToJS(data, compressed.Bytes())
-	return data, nil
+
+	result := js.Global().Get("Object").New()
+	result.Set("parts", slab.parts)
+	result.Set("consumed", float64(consumed))
+	return result, nil
 }
 
 func processImage(job, host js.Value) (any, error) {

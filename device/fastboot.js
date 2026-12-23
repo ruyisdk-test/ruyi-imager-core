@@ -288,10 +288,9 @@ export class FastbootSession {
     }
     const elapsed = Date.now() - started;
     if (
-      bytes.byteLength <= 64 ||
       result.status !== 'ok' ||
       result.bytesWritten !== bytes.byteLength ||
-      elapsed > 500
+      elapsed > 1000
     ) {
       this.debug(
         `transferOut(EP${this.output}, ${bytes.byteLength}B) -> status=${result.status} written=${result.bytesWritten} (${elapsed}ms)`,
@@ -308,9 +307,6 @@ export class FastbootSession {
     for (;;) {
       this.signal.throwIfAborted();
       const started = Date.now();
-      this.debug(
-        `transferIn(EP${this.input}, ${readSize}B) start (opened=${this.device?.opened}, activeCfg=${this.device?.configuration?.configurationValue ?? 'null'})`,
-      );
       let result;
       try {
         result = await this.device.transferIn(this.input, readSize);
@@ -323,18 +319,19 @@ export class FastbootSession {
       const elapsed = Date.now() - started;
       const len = result.data?.byteLength ?? -1;
       const packet = result.data ? decoder.decode(result.data) : '';
-      this.debug(
-        `transferIn(EP${this.input}, ${readSize}B) -> status=${result.status} len=${len} (${elapsed}ms) hex=[${hexPreview(result.data)}] text=${JSON.stringify(packet.split('\0', 1)[0])}`,
-      );
       if (
         result.status !== 'ok' ||
         !result.data ||
         result.data.byteLength < 4 ||
         result.data.byteLength > readSize
-      )
+      ) {
+        this.debug(
+          `transferIn(EP${this.input}, ${readSize}B) -> status=${result.status} len=${len} (${elapsed}ms) hex=[${hexPreview(result.data)}] text=${JSON.stringify(packet.split('\0', 1)[0])}`,
+        );
         throw Error(
           `Invalid fastboot reply (status=${result.status}, len=${len})`,
         );
+      }
       const type = packet.slice(0, 4),
         value = packet.slice(4).split('\0', 1)[0];
       this.trace(`← ${type}${value ? ` ${value}` : ''}`);
@@ -390,25 +387,10 @@ export class FastbootSession {
     if (!/^[\da-f]{8}$/i.test(accepted) || parseInt(accepted, 16) !== file.size)
       throw Error('Device accepted a different download size');
     const chunkSize = 1048576;
-    const totalChunks = Math.ceil(file.size / chunkSize);
-    const started = Date.now();
-    this.debug(
-      `download(): sending ${file.size}B in ${totalChunks} chunks (chunkSize=${chunkSize}B)`,
-    );
-    let chunkIndex = 0;
     for (let offset = 0; offset < file.size; offset += chunkSize) {
-      chunkIndex++;
       const buf = await file.slice(offset, offset + chunkSize).arrayBuffer();
-      if (chunkIndex === 1 || chunkIndex === totalChunks) {
-        this.debug(
-          `download(): chunk ${chunkIndex}/${totalChunks} offset=${offset} len=${buf.byteLength}`,
-        );
-      }
       await this.send(buf);
     }
-    this.debug(
-      `download(): all ${file.size}B sent in ${Date.now() - started}ms, awaiting OKAY`,
-    );
     if ((await this.response()).type !== 'OKAY')
       throw Error('Device did not accept the download');
   }
