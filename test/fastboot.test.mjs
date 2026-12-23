@@ -225,3 +225,37 @@ test('getvar reports an empty OKAY payload and a missing variable', async () => 
     { status: 1, output: "FAILED (remote: 'unknown variable')" },
   );
 });
+
+test('response reads at least the IN endpoint max packet size and strips NUL padding', async () => {
+  const session = new FastbootSession(
+    () => {},
+    () => {},
+    new AbortController().signal,
+  );
+  const readLengths = [];
+  const padded = (text, size) => {
+    const buf = new Uint8Array(size);
+    buf.set(new TextEncoder().encode(text));
+    return buf;
+  };
+  const replies = [padded('DATA00000004', 512), padded('OKAY', 512)];
+  session.input = 1;
+  session.output = 2;
+  session.inputPacketSize = 512;
+  session.device = {
+    opened: true,
+    transferOut: async (_, bytes) => ({
+      status: 'ok',
+      bytesWritten: bytes.byteLength,
+    }),
+    transferIn: async (_, length) => {
+      readLengths.push(length);
+      return { status: 'ok', data: new DataView(replies.shift().buffer) };
+    },
+  };
+  await session.execute(
+    ['fastboot', 'stage', 'FSBL.bin'],
+    new Map([['FSBL.bin', new Blob([Uint8Array.from([1, 2, 3, 4])])]]),
+  );
+  assert.deepEqual(readLengths, [512, 512]);
+});

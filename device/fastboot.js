@@ -85,6 +85,7 @@ export class FastbootSession {
       );
       if (event.device === this.device) {
         this.device = null;
+        this.inputPacketSize = null;
         this.limit = null;
         this.status('Disconnected');
       }
@@ -204,6 +205,7 @@ export class FastbootSession {
       this.device = device;
       this.lastDevice = device;
       this.input = match.input.endpointNumber;
+      this.inputPacketSize = match.input.packetSize || 64;
       this.output = match.output.endpointNumber;
       this.usb2Bulk =
         [8, 16, 32, 64, 512].includes(match.output.packetSize) &&
@@ -302,18 +304,19 @@ export class FastbootSession {
   }
   async response() {
     const info = [];
+    const readSize = Math.max(64, this.inputPacketSize || 64);
     for (;;) {
       this.signal.throwIfAborted();
       const started = Date.now();
       this.debug(
-        `transferIn(EP${this.input}, 64B) start (opened=${this.device?.opened}, activeCfg=${this.device?.configuration?.configurationValue ?? 'null'})`,
+        `transferIn(EP${this.input}, ${readSize}B) start (opened=${this.device?.opened}, activeCfg=${this.device?.configuration?.configurationValue ?? 'null'})`,
       );
       let result;
       try {
-        result = await this.device.transferIn(this.input, 64);
+        result = await this.device.transferIn(this.input, readSize);
       } catch (error) {
         this.debug(
-          `transferIn(EP${this.input}, 64B) THREW after ${Date.now() - started}ms: ${formatError(error)} (opened=${this.device?.opened}, activeCfg=${this.device?.configuration?.configurationValue ?? 'null'})`,
+          `transferIn(EP${this.input}, ${readSize}B) THREW after ${Date.now() - started}ms: ${formatError(error)} (opened=${this.device?.opened}, activeCfg=${this.device?.configuration?.configurationValue ?? 'null'})`,
         );
         throw error;
       }
@@ -321,19 +324,19 @@ export class FastbootSession {
       const len = result.data?.byteLength ?? -1;
       const packet = result.data ? decoder.decode(result.data) : '';
       this.debug(
-        `transferIn(EP${this.input}, 64B) -> status=${result.status} len=${len} (${elapsed}ms) hex=[${hexPreview(result.data)}] text=${JSON.stringify(packet)}`,
+        `transferIn(EP${this.input}, ${readSize}B) -> status=${result.status} len=${len} (${elapsed}ms) hex=[${hexPreview(result.data)}] text=${JSON.stringify(packet.split('\0', 1)[0])}`,
       );
       if (
         result.status !== 'ok' ||
         !result.data ||
         result.data.byteLength < 4 ||
-        result.data.byteLength > 64
+        result.data.byteLength > readSize
       )
         throw Error(
           `Invalid fastboot reply (status=${result.status}, len=${len})`,
         );
       const type = packet.slice(0, 4),
-        value = packet.slice(4).replace(/\0+$/, '');
+        value = packet.slice(4).split('\0', 1)[0];
       this.trace(`← ${type}${value ? ` ${value}` : ''}`);
       if (type === 'INFO' || type === 'TEXT') {
         if (info.length >= maxInfoPackets)
@@ -441,6 +444,7 @@ export class FastbootSession {
         await this.command(action);
         const previous = this.device;
         this.device = null;
+        this.inputPacketSize = null;
         this.limit = null;
         await previous?.close().catch(() => {});
         this.status('Waiting for next boot stage');
@@ -514,5 +518,6 @@ export class FastbootSession {
     navigator.usb?.removeEventListener('disconnect', this.disconnect);
     await this.device?.close().catch(() => {});
     this.device = null;
+    this.inputPacketSize = null;
   }
 }
