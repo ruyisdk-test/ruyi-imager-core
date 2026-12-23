@@ -81,6 +81,10 @@ export class ProvisionRuntime {
       });
     });
   }
+  setDebug(enabled) {
+    if (this.closedReason) return;
+    this.worker.postMessage({ debug: Boolean(enabled) });
+  }
   warmup() {
     return this.run({ kind: 'warmup' });
   }

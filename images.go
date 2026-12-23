@@ -85,6 +85,15 @@ func (c *cachedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return total, nil
 }
 
+func isDebugEnabled(host js.Value, fallback bool) bool {
+	if host.Truthy() {
+		if fn := host.Get("isDebug"); fn.Type() == js.TypeFunction {
+			return host.Call("isDebug").Truthy()
+		}
+	}
+	return fallback
+}
+
 func debugLog(host js.Value, enabled bool, message string) {
 	if !enabled {
 		return
@@ -136,18 +145,18 @@ func (reader blobReader) ReadAt(buffer []byte, offset int64) (int, error) {
 		readIndex = *reader.reads
 	}
 	end := min(reader.size, offset+int64(len(buffer)))
-	if reader.debug && readIndex <= 3 {
+	if isDebugEnabled(reader.host, reader.debug) && readIndex <= 3 {
 		debugLog(reader.host, true, fmt.Sprintf("ReadAt #%d start offset=%d end=%d len=%d", readIndex, offset, end, end-offset))
 	}
 	started := time.Now()
 	data, err := await(reader.blob.Call("slice", float64(offset), float64(offset+int64(len(buffer)))).Call("arrayBuffer"))
 	elapsed := time.Since(started)
 	if err != nil {
-		debugLog(reader.host, reader.debug, fmt.Sprintf("ReadAt #%d ERROR offset=%d len=%d dur=%dms err=%v", readIndex, offset, end-offset, elapsed.Milliseconds(), err))
+		debugLog(reader.host, isDebugEnabled(reader.host, reader.debug), fmt.Sprintf("ReadAt #%d ERROR offset=%d len=%d dur=%dms err=%v", readIndex, offset, end-offset, elapsed.Milliseconds(), err))
 		return 0, err
 	}
 	count := js.CopyBytesToGo(buffer, js.Global().Get("Uint8Array").New(data))
-	if reader.debug && (readIndex <= 3 || elapsed >= 500*time.Millisecond) {
+	if isDebugEnabled(reader.host, reader.debug) && (readIndex <= 3 || elapsed >= 500*time.Millisecond) {
 		debugLog(reader.host, true, fmt.Sprintf("ReadAt #%d done offset=%d count=%d dur=%dms", readIndex, offset, count, elapsed.Milliseconds()))
 	}
 	if count < len(buffer) {
@@ -327,7 +336,7 @@ func processImage(job, host js.Value) (any, error) {
 	section := io.NewSectionReader(source, 0, source.size)
 	if job.Get("kind").String() == "hash" {
 		started := time.Now()
-		debugLog(host, debug, fmt.Sprintf("hash start size=%d buffer=%d", source.size, bufferSize))
+		debugLog(host, isDebugEnabled(host, debug), fmt.Sprintf("hash start size=%d buffer=%d", source.size, bufferSize))
 		digest := sha256.New()
 		progress := &extractionProgress{host: host, total: uint64(source.size)}
 		buf := make([]byte, bufferSize)
@@ -339,7 +348,7 @@ func processImage(job, host js.Value) (any, error) {
 				digest.Write(buf[:n])
 				progress.Write(buf[:n])
 				done += int64(n)
-				if debug && (time.Since(lastReport) >= 2*time.Second || done == source.size) {
+				if isDebugEnabled(host, debug) && (time.Since(lastReport) >= 2*time.Second || done == source.size) {
 					elapsed := time.Since(started)
 					mbps := 0.0
 					if elapsed > 0 {
@@ -357,12 +366,12 @@ func processImage(job, host js.Value) (any, error) {
 				break
 			}
 			if readErr != nil {
-				debugLog(host, debug, fmt.Sprintf("hash ERROR after done=%d reads=%d err=%v", done, reads, readErr))
+				debugLog(host, isDebugEnabled(host, debug), fmt.Sprintf("hash ERROR after done=%d reads=%d err=%v", done, reads, readErr))
 				return nil, readErr
 			}
 		}
 		sum := hex.EncodeToString(digest.Sum(nil))
-		debugLog(host, debug, fmt.Sprintf("hash done size=%d reads=%d elapsed=%dms sha256=%s...", source.size, reads, time.Since(started).Milliseconds(), sum[:min(12, len(sum))]))
+		debugLog(host, isDebugEnabled(host, debug), fmt.Sprintf("hash done size=%d reads=%d elapsed=%dms sha256=%s...", source.size, reads, time.Since(started).Milliseconds(), sum[:min(12, len(sum))]))
 		return sum, nil
 	}
 	name := job.Get("name").String()
@@ -492,6 +501,6 @@ func processImage(job, host js.Value) (any, error) {
 		}
 	}
 	host.Call("progress", 100)
-	debugLog(host, debug, fmt.Sprintf("extract done name=%s reads=%d", name, reads))
+	debugLog(host, isDebugEnabled(host, debug), fmt.Sprintf("extract done name=%s reads=%d", name, reads))
 	return found, nil
 }

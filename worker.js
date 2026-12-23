@@ -1,4 +1,5 @@
 let runtime;
+let debugEnabled;
 const responses = new Map();
 const snapshots = new Map();
 let sequence = 0;
@@ -38,6 +39,10 @@ function parts(name) {
 }
 
 self.onmessage = async ({ data }) => {
+  if (data.debug !== undefined) {
+    debugEnabled = Boolean(data.debug);
+    return;
+  }
   if (data.reply !== undefined) {
     const pending = responses.get(data.reply);
     if (pending) {
@@ -49,10 +54,11 @@ self.onmessage = async ({ data }) => {
     return;
   }
   const { id, runtimeURL, api, job } = data;
-  const debug = Boolean(job?.debug);
+  const isDebug = () =>
+    debugEnabled !== undefined ? debugEnabled : Boolean(job?.debug);
   let writer;
   try {
-    if (debug) {
+    if (isDebug()) {
       globalThis.console?.log?.(
         `[worker] job#${id} start kind=${job.kind}`,
         job.file
@@ -83,6 +89,7 @@ self.onmessage = async ({ data }) => {
       return parts(job.modules[name]);
     };
     const host = {
+      isDebug,
       progress: (percent) => {
         if (data.reportProgress) self.postMessage({ id, percent });
       },
@@ -119,7 +126,7 @@ self.onmessage = async ({ data }) => {
       },
     };
     const result = await runProvisionTask(job, host);
-    if (debug) {
+    if (isDebug()) {
       globalThis.console?.log?.(`[worker] job#${id} done kind=${job.kind}`);
     }
     if (job.kind === 'preview') {
